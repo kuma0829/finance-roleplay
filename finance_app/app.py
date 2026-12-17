@@ -68,12 +68,12 @@ QUESTIONS = {
 }
 
 IMAGE_FILES = {
-    "Q1": "assets/q1_fukuri.jpg",
-    "Q2": "assets/q2_kokusai.jpg",
-    "Q3": "assets/q3_nisa.jpg",
-    "Q4": "assets/q4_shougakukin.jpg",
-    "Q5": "assets/q5_loan.jpg",
-    "Q6": "assets/q6_bunsan.jpg"
+    "Q1": "finance_app/assets/q1_fukuri.jpg",
+    "Q2": "finance_app/assets/q2_kokusai.jpg",
+    "Q3": "finance_app/assets/q3_nisa.jpg",
+    "Q4": "finance_app/assets/q4_shougakukin.jpg",
+    "Q5": "finance_app/assets/q5_loan.jpg",
+    "Q6": "finance_app/assets/q6_bunsan.jpg"
 }
 
 # ==========================================
