@@ -1,4 +1,10 @@
+import json
+import uuid
+from datetime import datetime, timezone
+import urllib.error
+import urllib.request
 from pathlib import Path
+
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
@@ -272,7 +278,6 @@ def resolve_image_path(rel_path: str) -> Path:
         return candidate
     if (BASE_DIR / candidate).exists():
         return BASE_DIR / candidate
-    # views/app.py のように一段深い場所から実行される場合のフォールバック
     if candidate.parts and candidate.parts[0] == BASE_DIR.name:
         trimmed = Path(*candidate.parts[1:])
         if (BASE_DIR / trimmed).exists():
@@ -321,6 +326,49 @@ def scroll_to_top(trigger_key: str):
     )
 
 
+def get_session_id() -> str:
+    if "session_id" not in st.session_state:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        st.session_state.session_id = f"{ts}_{uuid.uuid4().hex[:8]}"
+    return st.session_state.session_id
+
+
+def post_log_to_sheets(q_key: str, event: str, extra: dict | None = None) -> bool:
+    record = {
+        "token": st.secrets.get("LOG_WEBHOOK_TOKEN", ""),
+        "timestamp_jst": datetime.now().isoformat(timespec="seconds"),
+        "session_id": get_session_id(),
+        "participant_code": st.session_state.get("participant_code", ""),
+        "question": q_key,
+        "event": event,
+        "quiz_results": st.session_state.get("quiz_results", {}),
+        "messages": st.session_state.get("messages", []),
+        "extra": extra or {},
+    }
+    st.session_state.setdefault("dialogue_logs", []).append(record)
+
+    url = st.secrets.get("LOG_WEBHOOK_URL", "")
+    if not url:
+        return False
+
+    body = json.dumps(record, ensure_ascii=False).encode("utf-8")
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if data.get("ok"):
+                    return True
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            st.session_state.setdefault("log_errors", []).append(str(e))
+    return False
+
+
 def render_self_quiz(q_key: str):
     questions = SELF_QUIZ.get(q_key, [])
     if not questions:
@@ -359,11 +407,15 @@ def render_self_quiz(q_key: str):
             if missed:
                 st.info(f"今回の要確認ポイント：{', '.join(missed)}。AI生徒との対話でも意識して説明してみましょう。")
 
+
 # ==========================================
 # サイドバーメニュー構築
 # ==========================================
 if "quiz_results" not in st.session_state:
     st.session_state.quiz_results = {}
+
+if "client" not in st.session_state:
+    st.session_state.client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
 st.sidebar.title("🏫 学習ステップ")
 menu_options = [
@@ -383,6 +435,28 @@ if st.session_state.quiz_results:
     st.sidebar.markdown("**自己採点クイズ記録**")
     for k, (sc, tot) in st.session_state.quiz_results.items():
         st.sidebar.caption(f"- {k}: {sc}/{tot}")
+
+st.sidebar.markdown("---")
+st.session_state.participant_code = st.sidebar.text_input(
+    "参加者コード（フォームと共通）",
+    value=st.session_state.get("participant_code", ""),
+    placeholder="例: T01",
+)
+st.sidebar.caption(f"セッションID: `{get_session_id()}`")
+
+all_logs = st.session_state.get("dialogue_logs", [])
+if all_logs:
+    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in all_logs) + "\n"
+    st.sidebar.download_button(
+        label="💾 ログをJSONLで保存（控え）",
+        data=jsonl_text.encode("utf-8"),
+        file_name=f"dialogue_log_{get_session_id()}.jsonl",
+        mime="application/jsonl",
+        use_container_width=True,
+    )
+
+if st.session_state.get("log_errors"):
+    st.sidebar.error(f"送信エラー: {st.session_state['log_errors'][-1]}")
 
 st.sidebar.markdown("---")
 st.sidebar.caption(SUPPORT_INFO)
@@ -425,12 +499,14 @@ elif selected_page == "4. AI生徒の対話（メイン）":
     # チャットの初期化＆問題切り替え処理
     q_changed = "current_q" not in st.session_state or st.session_state.current_q != selected_q_key
     if q_changed or reset_clicked:
+        if st.session_state.get("messages"):
+            post_log_to_sheets(
+                st.session_state.get("current_q", selected_q_key),
+                "reset_or_switch",
+            )
         st.session_state.current_q = selected_q_key
         st.session_state.messages = []
         st.session_state.scroll_seq = st.session_state.get("scroll_seq", 0) + 1
-
-        if "client" not in st.session_state:
-            st.session_state.client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
         config = types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
@@ -468,10 +544,14 @@ elif selected_page == "4. AI生徒の対話（メイン）":
     if len(st.session_state.messages) == 0:
         if st.button(f"▶ {QUESTIONS[selected_q_key]}の授業を開始する", type="primary"):
             with st.spinner("生徒が質問に来ています..."):
-                hidden_prompt = f"先生が来ました。あなたは提示された図解資料を事前に見ています。{selected_q_key}の質問から始めてください。"
+                hidden_prompt = (
+                    f"先生が来ました。あなたは提示された図解資料を事前に見ています。"
+                    f"{selected_q_key}の質問から始めてください。"
+                )
                 payload = [hidden_prompt] + [img for _, img in loaded_images]
                 response = st.session_state.chat_session.send_message(payload)
                 st.session_state.messages.append({"role": "assistant", "content": response.text})
+                post_log_to_sheets(selected_q_key, "start")
                 st.session_state.scroll_seq = st.session_state.get("scroll_seq", 0) + 1
             st.rerun()
 
@@ -492,4 +572,10 @@ elif selected_page == "4. AI生徒の対話（メイン）":
                 st.markdown(response.text)
 
         st.session_state.messages.append({"role": "assistant", "content": response.text})
+        is_rubric_end = "---" in response.text and "ルーブリック評価" in response.text
+        post_log_to_sheets(
+            selected_q_key,
+            "rubric_end" if is_rubric_end else "turn",
+        )
+
         
